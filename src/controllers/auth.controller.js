@@ -35,13 +35,17 @@ const login = async (req, res, next) => {
 
     if (error) return res.status(401).json({ error: 'Credenciales inválidas.' });
 
+    // Obtener perfil completo con rol
+    const { data: profile } = await supabase
+      .from('profiles')
+      .select('id, full_name, role, avatar_url')
+      .eq('id', data.user.id)
+      .single();
+
     res.json({
       access_token: data.session.access_token,
       refresh_token: data.session.refresh_token,
-      user: {
-        id: data.user.id,
-        email: data.user.email,
-      },
+      user: profile,
     });
   } catch (err) {
     next(err);
@@ -84,7 +88,7 @@ const refresh = async (req, res, next) => {
  * GET /api/auth/me
  */
 const me = async (req, res) => {
-  res.json({ user: req.user.profile });
+  res.json(req.user.profile);
 };
 
 module.exports = { register, login, logout, refresh, me };
