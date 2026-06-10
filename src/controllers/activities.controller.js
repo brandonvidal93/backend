@@ -1,14 +1,47 @@
-const { supabase, supabaseAdmin } = require('../config/supabase');
+const { supabaseAdmin } = require('../config/supabase');
+
+// ─── Helper: obtener comités del usuario actual ───────────────────────────────
+async function getUserCommitteeIds(userId) {
+  const { data } = await supabaseAdmin
+    .from('committee_members')
+    .select('committee_id')
+    .eq('user_id', userId);
+  return data?.map((m) => m.committee_id) ?? [];
+}
+
+// ─── Helper: verificar que el usuario puede modificar esta actividad ──────────
+async function canEditActivity(activityId, userId, role) {
+  if (role === 'admin' || role === 'editor') return true;
+
+  // viewer = editor de comité: solo si la actividad pertenece a alguno de sus comités
+  const userCommitteeIds = await getUserCommitteeIds(userId);
+  if (!userCommitteeIds.length) return false;
+
+  const { data } = await supabaseAdmin
+    .from('activity_committees')
+    .select('committee_id')
+    .eq('activity_id', activityId)
+    .in('committee_id', userCommitteeIds);
+
+  return data && data.length > 0;
+}
+
+// ─── Sincronizar estados automáticamente ─────────────────────────────────────
+async function syncStatuses() {
+  await supabaseAdmin.rpc('sync_activity_statuses');
+}
 
 /**
  * GET /api/activities
- * Soporta filtros: ?status=planned&committee_id=xxx&approval_status=pending
  */
 const getAll = async (req, res, next) => {
   try {
-    const { status, committee_id, approval_status } = req.query;
+    await syncStatuses();
 
-    let query = supabase
+    const { status, committee_id, approval_status } = req.query;
+    const { role, id: userId } = req.user.profile;
+
+    let query = supabaseAdmin
       .from('activities')
       .select(`
         *,
@@ -19,8 +52,29 @@ const getAll = async (req, res, next) => {
 
     if (status) query = query.eq('status', status);
     if (approval_status) query = query.eq('approval_status', approval_status);
-    if (committee_id) {
-      query = query.eq('activity_committees.committee_id', committee_id);
+
+    // viewer = editor de comité: filtrar solo actividades de sus comités
+    if (role === 'viewer') {
+      const userCommitteeIds = await getUserCommitteeIds(userId);
+      if (userCommitteeIds.length === 0) {
+        return res.json([]);
+      }
+      // Obtener IDs de actividades de sus comités
+      const { data: acData } = await supabaseAdmin
+        .from('activity_committees')
+        .select('activity_id')
+        .in('committee_id', userCommitteeIds);
+      const activityIds = [...new Set(acData?.map((a) => a.activity_id) ?? [])];
+      if (!activityIds.length) return res.json([]);
+      query = query.in('id', activityIds);
+    } else if (committee_id) {
+      const { data: acData } = await supabaseAdmin
+        .from('activity_committees')
+        .select('activity_id')
+        .eq('committee_id', committee_id);
+      const activityIds = acData?.map((a) => a.activity_id) ?? [];
+      if (!activityIds.length) return res.json([]);
+      query = query.in('id', activityIds);
     }
 
     const { data, error } = await query;
@@ -36,7 +90,7 @@ const getAll = async (req, res, next) => {
  */
 const getById = async (req, res, next) => {
   try {
-    const { data, error } = await supabase
+    const { data, error } = await supabaseAdmin
       .from('activities')
       .select(`
         *,
@@ -60,24 +114,31 @@ const getById = async (req, res, next) => {
 const create = async (req, res, next) => {
   try {
     const { name, description, location, start_date, end_date, committee_ids } = req.body;
+    const { id: userId, role } = req.user.profile;
 
-    // Crear actividad
-    const { data: activity, error } = await supabase
+    // viewer sin comités no puede crear
+    if (role === 'viewer') {
+      const userCommitteeIds = await getUserCommitteeIds(userId);
+      const validIds = committee_ids?.filter((id) => userCommitteeIds.includes(id)) ?? [];
+      if (!validIds.length) {
+        return res.status(403).json({ error: 'Solo puedes crear actividades en tus comités asignados.' });
+      }
+    }
+
+    const { data: activity, error } = await supabaseAdmin
       .from('activities')
-      .insert({ name, description, location, start_date, end_date, created_by: req.user.id })
+      .insert({ name, description, location, start_date, end_date, created_by: userId })
       .select()
       .single();
 
     if (error) return res.status(400).json({ error: error.message });
 
-    // Asociar comités
     if (committee_ids?.length) {
       const relations = committee_ids.map((committee_id) => ({
         activity_id: activity.id,
         committee_id,
       }));
-      const { error: relError } = await supabase.from('activity_committees').insert(relations);
-      if (relError) return res.status(400).json({ error: relError.message });
+      await supabaseAdmin.from('activity_committees').insert(relations);
     }
 
     res.status(201).json(activity);
@@ -92,8 +153,14 @@ const create = async (req, res, next) => {
 const update = async (req, res, next) => {
   try {
     const { name, description, location, start_date, end_date, status, committee_ids } = req.body;
+    const { id: userId, role } = req.user.profile;
 
-    const { data, error } = await supabase
+    const allowed = await canEditActivity(req.params.id, userId, role);
+    if (!allowed) {
+      return res.status(403).json({ error: 'No tienes permiso para editar esta actividad.' });
+    }
+
+    const { data, error } = await supabaseAdmin
       .from('activities')
       .update({ name, description, location, start_date, end_date, status })
       .eq('id', req.params.id)
@@ -102,15 +169,14 @@ const update = async (req, res, next) => {
 
     if (error) return res.status(400).json({ error: error.message });
 
-    // Actualizar comités si se envían
-    if (committee_ids) {
-      await supabase.from('activity_committees').delete().eq('activity_id', req.params.id);
+    if (committee_ids !== undefined) {
+      await supabaseAdmin.from('activity_committees').delete().eq('activity_id', req.params.id);
       if (committee_ids.length) {
         const relations = committee_ids.map((committee_id) => ({
           activity_id: req.params.id,
           committee_id,
         }));
-        await supabase.from('activity_committees').insert(relations);
+        await supabaseAdmin.from('activity_committees').insert(relations);
       }
     }
 
@@ -125,7 +191,14 @@ const update = async (req, res, next) => {
  */
 const remove = async (req, res, next) => {
   try {
-    const { error } = await supabase
+    const { id: userId, role } = req.user.profile;
+
+    const allowed = await canEditActivity(req.params.id, userId, role);
+    if (!allowed) {
+      return res.status(403).json({ error: 'No tienes permiso para eliminar esta actividad.' });
+    }
+
+    const { error } = await supabaseAdmin
       .from('activities')
       .delete()
       .eq('id', req.params.id);
@@ -139,11 +212,10 @@ const remove = async (req, res, next) => {
 
 /**
  * PATCH /api/activities/:id/approve
- * Solo admin o editor global
  */
 const approve = async (req, res, next) => {
   try {
-    const { data, error } = await supabase
+    const { data, error } = await supabaseAdmin
       .from('activities')
       .update({
         approval_status: 'approved',
@@ -164,13 +236,12 @@ const approve = async (req, res, next) => {
 
 /**
  * PATCH /api/activities/:id/reject
- * Solo admin o editor global
  */
 const reject = async (req, res, next) => {
   try {
     const { reason } = req.body;
 
-    const { data, error } = await supabase
+    const { data, error } = await supabaseAdmin
       .from('activities')
       .update({
         approval_status: 'rejected',

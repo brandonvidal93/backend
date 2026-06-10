@@ -8,6 +8,7 @@ const authRoutes = require('./routes/auth.routes');
 const committeesRoutes = require('./routes/committees.routes');
 const activitiesRoutes = require('./routes/activities.routes');
 const usersRoutes = require('./routes/users.routes');
+const publicRoutes = require('./routes/public.routes');
 const { errorHandler } = require('./middlewares/error.middleware');
 
 const app = express();
@@ -19,7 +20,10 @@ app.use(cors({ origin: process.env.CLIENT_URL || 'http://localhost:3000' }));
 app.use(morgan('dev'));
 app.use(express.json());
 
-// Rutas
+// Rutas públicas (sin autenticación)
+app.use('/api/public', publicRoutes);
+
+// Rutas privadas
 app.use('/api/auth', authRoutes);
 app.use('/api/committees', committeesRoutes);
 app.use('/api/activities', activitiesRoutes);

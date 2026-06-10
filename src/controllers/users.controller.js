@@ -8,7 +8,7 @@ const getAll = async (req, res, next) => {
   try {
     const { data, error } = await supabaseAdmin
       .from('profiles')
-      .select('id, full_name, role, avatar_url, created_at')
+      .select('id, full_name, role, avatar_url, created_at, committee_members(committee_id, committees(id, name, color))')
       .order('full_name');
 
     if (error) return res.status(400).json({ error: error.message });
